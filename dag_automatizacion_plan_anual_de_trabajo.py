@@ -444,39 +444,106 @@ def clean_and_transform_file(file_path):
             xls = pd.ExcelFile(file_path)
             sheet_names = [s.lower() for s in xls.sheet_names]
             
-            target_sheets = ['resumen', 'plan anual de trabajo']
             actual_sheet_name = None
-            for ts in target_sheets:
-                if ts in sheet_names:
-                    actual_sheet_name = xls.sheet_names[sheet_names.index(ts)]
-                    break
+            if 'plan anual de trabajo' in sheet_names:
+                actual_sheet_name = xls.sheet_names[sheet_names.index('plan anual de trabajo')]
+            elif 'resumen' in sheet_names:
+                actual_sheet_name = xls.sheet_names[sheet_names.index('resumen')]
+            else:
+                actual_sheet_name = xls.sheet_names[0]
             
-            if not actual_sheet_name:
-                logging.warning(f"      [SKIP] Target sheet not found in {file_path}. Available: {xls.sheet_names}")
-                return False, f"Target sheet not found. Available: {xls.sheet_names}"
+            logging.info(f"      [INFO] Sheet used: {actual_sheet_name}")
             
-            # Read with header on row 4 (index 3 in pandas)
-            df = pd.read_excel(file_path, sheet_name=actual_sheet_name, header=3)
+            # Read rows 4 and 5 to check for single or combined headers
+            df_headers = pd.read_excel(file_path, sheet_name=actual_sheet_name, header=None, skiprows=3, nrows=2)
+            
+            row4 = df_headers.iloc[0].astype(str).str.strip().replace({'nan': '', 'None': '', 'NoneType': ''})
+            
+            is_combined = False
+            if len(df_headers) > 1:
+                row5 = df_headers.iloc[1].astype(str).str.strip().replace({'nan': '', 'None': '', 'NoneType': ''})
+                if not row5.replace('', pd.NA).isna().all():
+                    row5_lower = row5.str.lower()
+                    row4_lower = row4.str.lower()
+                    
+                    months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
+                    row5_has_months = row5_lower.isin(months).any()
+                    row4_has_months = row4_lower.isin(months).any()
+                    
+                    if row5_has_months:
+                        is_combined = True
+                    elif row4_has_months:
+                        is_combined = False
+                    else:
+                        is_data = row5_lower.isin(['p', 'e', 'p*', 'e*']).any() or row5.str.match(r'^\d+(\.\d+)+').any()
+                        is_combined = not is_data
+            
+            if is_combined:
+                logging.info("      [INFO] Header type detected: Combined (Rows 4 and 5)")
+                raw_headers = []
+                for r4, r5 in zip(row4, row5):
+                    if r4 and r5:
+                        raw_headers.append(f"{r4}_{r5}")
+                    else:
+                        raw_headers.append(r4 or r5)
+            else:
+                logging.info("      [INFO] Header type detected: Single (Row 4)")
+                raw_headers = row4.tolist()
+                
+            unique_headers = []
+            seen = set()
+            for idx, h in enumerate(raw_headers):
+                h = " ".join(str(h).split())
+                if not h:
+                    h = f"Unnamed_{idx}"
+                base_h = h
+                counter = 1
+                while h in seen:
+                    h = f"{base_h}_{counter}"
+                    counter += 1
+                seen.add(h)
+                unique_headers.append(h)
+                
+            df = pd.read_excel(file_path, sheet_name=actual_sheet_name, skiprows=5 if is_combined else 4, header=None)
+            
+            if len(df.columns) > len(unique_headers):
+                df = df.iloc[:, :len(unique_headers)]
+            elif len(df.columns) < len(unique_headers):
+                unique_headers = unique_headers[:len(df.columns)]
+                
+            df.columns = unique_headers
             
         except Exception as e:
-            logging.error(f"      [ERROR] Could not read sheet 'resumen' or header=3 for {file_path}: {e}")
-            return False, f"Could not read sheet or header=3: {str(e)}"
+            logging.error(f"      [ERROR] Could not read sheet or headers for {file_path}: {e}")
+            return False, f"Could not read sheet or headers: {str(e)}"
 
         # 2. Normalize Headers to find required columns
-        # Required structural columns (normalized mapping)
+        # Expanded dictionary to capture many variations for robustness
         expected_columns = {
             'ciclo': 'CICLO',
+            'fase': 'CICLO',
             'estandar': 'ESTÁNDAR',
+            'estandares': 'ESTÁNDAR',
             'responsable': 'RESPONSABLE',
+            'responsables': 'RESPONSABLE',
+            'encargado': 'RESPONSABLE',
             'objetivo_actividades_y_recursos': 'OBJETIVO, ACTIVIDADES Y RECURSOS',
+            'objetivo_y_actividades': 'OBJETIVO, ACTIVIDADES Y RECURSOS',
+            'actividades_y_recursos': 'OBJETIVO, ACTIVIDADES Y RECURSOS',
+            'actividades': 'OBJETIVO, ACTIVIDADES Y RECURSOS',
             'cumplimiento_legal': 'CUMPLIMIENTO LEGAL',
+            'marco_legal': 'CUMPLIMIENTO LEGAL',
+            'requisito_legal': 'CUMPLIMIENTO LEGAL',
             'status': 'STATUS',
+            'frecuencia': 'STATUS',
+            'estado': 'STATUS',
             'enero': 'Enero', 'febrero': 'Febrero', 'marzo': 'Marzo',
             'abril': 'Abril', 'mayo': 'Mayo', 'junio': 'Junio',
             'julio': 'Julio', 'agosto': 'Agosto', 'septiembre': 'Septiembre',
             'octubre': 'Octubre', 'noviembre': 'Noviembre', 'diciembre': 'Diciembre'
         }
         
+        target_columns = list(dict.fromkeys(expected_columns.values())) # unique targets
         col_mapping = {}
         for col in df.columns:
             # Clean column name
@@ -489,17 +556,33 @@ def clean_and_transform_file(file_path):
                 norm_col = 'objetivo_actividades_y_recursos'
             
             if norm_col in expected_columns:
-                col_mapping[col] = expected_columns[norm_col]
+                target_col = expected_columns[norm_col]
+                if target_col not in col_mapping.values():
+                    col_mapping[col] = target_col
         
-        # Check if we have all necessary columns
-        missing_cols = set(expected_columns.values()) - set(col_mapping.values())
+        missing_cols = set(target_columns) - set(col_mapping.values())
         if missing_cols:
-            logging.warning(f"      [WARNING] Missing structural columns: {missing_cols}. File might not be standard. Skipping.")
-            return False, f"Missing columns: {missing_cols}"
+            logging.info(f"      [INFO] Missing columns created with NULL: {missing_cols}")
             
         # Rename and filter columns
         df.rename(columns=col_mapping, inplace=True)
-        df = df[list(expected_columns.values())]
+        
+        # --- NEW INFERENCE LOGIC ---
+        # If STATUS is still missing, but we have Enero, infer from the column immediately to its left
+        if 'STATUS' not in df.columns and 'Enero' in df.columns:
+            enero_idx = df.columns.tolist().index('Enero')
+            if enero_idx > 0:
+                potential_status_col = df.columns[enero_idx - 1]
+                if potential_status_col not in target_columns:
+                    df.rename(columns={potential_status_col: 'STATUS'}, inplace=True)
+                    logging.info(f"      [INFO] Inferred STATUS from unnamed column '{potential_status_col}' to the left of Enero.")
+        # ---------------------------
+        
+        for target_col in target_columns:
+            if target_col not in df.columns:
+                df[target_col] = None
+                
+        df = df[target_columns]
         
         # 3. Ffill descriptive columns
         desc_cols = ['CICLO', 'ESTÁNDAR', 'RESPONSABLE', 'OBJETIVO, ACTIVIDADES Y RECURSOS', 'CUMPLIMIENTO LEGAL']
@@ -507,12 +590,14 @@ def clean_and_transform_file(file_path):
         
         # 4. Filter Rows to only KEEP 'P' or 'E' statuses
         # The row MUST have a valid status. We clean the status first.
-        df['STATUS'] = df['STATUS'].astype(str).str.strip().str.upper()
-        # Remove asterisks if they imported as P* or E*
-        df['STATUS'] = df['STATUS'].str.replace(r'[^PE]', '', regex=True)
-        
-        # Keep only rows where STATUS is exactly 'P' or 'E'
-        df = df[df['STATUS'].isin(['P', 'E'])]
+        # Only apply string methods to non-null to prevent None -> "None" -> "E" bug!
+        if 'STATUS' in df.columns:
+            mask_notna = df['STATUS'].notna()
+            df.loc[mask_notna, 'STATUS'] = df.loc[mask_notna, 'STATUS'].astype(str).str.strip().str.upper()
+            df.loc[mask_notna, 'STATUS'] = df.loc[mask_notna, 'STATUS'].str.replace(r'[^PE]', '', regex=True)
+            
+            # Keep only rows where STATUS is exactly 'P' or 'E'
+            df = df[df['STATUS'].isin(['P', 'E'])]
         
         if df.empty:
             logging.warning("      [WARNING] File became empty after filtering valid STATUS rows.")
