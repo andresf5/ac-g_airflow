@@ -1,0 +1,777 @@
+from datetime import datetime, timedelta
+import logging
+import re
+import unicodedata
+import pandas as pd
+from airflow.providers.postgres.hooks.postgres import PostgresHook
+import os
+from airflow.utils.dates import days_ago
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.providers.google.common.hooks.base_google import GoogleBaseHook
+from googleapiclient.discovery import build
+import io
+import googleapiclient.http
+from airflow.models import Variable
+
+# Define default arguments
+default_args = {
+    'owner': 'airflow',
+    'depends_on_past': False,
+    'email_on_failure': False,
+    'email_on_retry': False,
+    'retries': 2,                    # Try twice
+    'retry_delay': timedelta(seconds=30), # Wait 30s between retries (fail faster for debugging)
+}
+
+# --- CONFIGURATION ---
+BASE_PATH = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(os.path.dirname(BASE_PATH), 'DATA', 'plan_de_trabajo')
+CONSOLIDATED_DIR = os.path.join(DATA_DIR, 'consolidados')
+
+def log_start(**kwargs):
+    logging.info(">>> STARTING DAG: automatizacion_plan_anual_de_trabajo")
+    logging.info(f"    Target Data Directory: {DATA_DIR}")
+
+def log_end(**kwargs):
+    logging.info(">>> FINISHED DAG: automatizacion_plan_anual_de_trabajo")
+
+def check_drive_access(**kwargs):
+    """
+    Task to verify credentials, check if folders are visible, and perform a quick search
+    to see if there are files matching the 'plan anual' and 'trabajo' criteria.
+    """
+    logging.info("=================================================================================")
+    logging.info(">>> STEP 1: Verifying Credentials and Drive Access")
+    logging.info("=================================================================================")
+    
+    try:
+        hook = GoogleBaseHook(gcp_conn_id='googleautomatizaciones')
+        creds = hook.get_credentials()
+        target_scopes = ['https://www.googleapis.com/auth/drive']
+        if hasattr(creds, 'with_scopes'):
+            creds = creds.with_scopes(target_scopes)
+            
+        service = build('drive', 'v3', credentials=creds, cache_discovery=False)
+        logging.info("    [SUCCESS] Credentials are VALID. Service built successfully.")
+        
+        # 1. Check if ANY folder is visible
+        logging.info(">>> Checking for visible folders...")
+        test_response = service.files().list(
+            q="mimeType='application/vnd.google-apps.folder' and trashed = false",
+            fields="files(id, name)",
+            pageSize=10
+        ).execute()
+        
+        folders = test_response.get('files', [])
+        if folders:
+            logging.info(f"    [SUCCESS] Drive is accessible. Found {len(folders)} visible folders (showing up to 10):")
+            for f in folders:
+                logging.info(f"      - {f.get('name')}")
+        else:
+            logging.warning("    [WARNING] No folders are visible in Drive. Ensure the service account has access permissions.")
+            
+        # 2. Check if ANY file/folder matches the criteria (Plan Anual de Trabajo)
+        logging.info(">>> Checking if there are files/folders matching criteria (plan, trabajo, anual)...")
+        search_query = "(name contains 'plan' or name contains 'trabajo' or name contains 'anual') and trashed = false"
+        criteria_response = service.files().list(
+            q=search_query,
+            fields="files(id, name, mimeType)",
+            pageSize=10
+        ).execute()
+        
+        criteria_items = criteria_response.get('files', [])
+        if criteria_items:
+            logging.info(f"    [SUCCESS] Found {len(criteria_items)} items matching basic criteria (showing up to 10):")
+            for item in criteria_items:
+                item_type = "Folder" if item.get('mimeType') == 'application/vnd.google-apps.folder' else "File"
+                logging.info(f"      - [{item_type}] {item.get('name')}")
+        else:
+            logging.warning("    [WARNING] No files or folders matching 'plan', 'trabajo' or 'anual' were found.")
+
+    except Exception as e:
+        logging.error(f"    [CRITICAL FAILURE] Verification failed: {e}")
+        raise e
+
+def normalize_text(text):
+    return unicodedata.normalize('NFD', text.lower()).encode('ascii', 'ignore').decode('ascii')
+
+def sanitize_filename(name):
+    """Sanitize filename: lowercase, replace spaces with underscores, remove special chars."""
+    name = normalize_text(name)
+    name = re.sub(r'[^\w\s-]', '', name)
+    return re.sub(r'[-\s]+', '_', name).strip('-_')
+
+def list_and_download_drive_files(**kwargs):
+    """
+    Connects to Google Drive, discovers relevant files, and downloads them locally.
+    Does NOT consolidate or upload to DB yet.
+    """
+    try:
+        logging.info("=================================================================================")
+        logging.info(">>> STEP 2: Starting Google Drive Discovery & Download")
+        logging.info("=================================================================================")
+
+        # Ensure directories exist
+        os.makedirs(DATA_DIR, exist_ok=True)
+        os.makedirs(CONSOLIDATED_DIR, exist_ok=True)
+        logging.info(f"    [SETUP] Ensured directory exists: {DATA_DIR}")
+        logging.info(f"    [SETUP] Ensured directory exists: {CONSOLIDATED_DIR}")
+
+        # 1. Credentials with Scopes
+        logging.info(">>> Getting Credentials...")
+        try:
+            #hook = GoogleBaseHook(gcp_conn_id='google_cloud_default')
+            hook = GoogleBaseHook(gcp_conn_id='googleautomatizaciones')
+
+            creds = hook.get_credentials()
+            
+            target_scopes = ['https://www.googleapis.com/auth/drive']
+            
+            if hasattr(creds, 'with_scopes'):
+                logging.info("    [INFO] Applying explicit Drive scopes to credentials...")
+                creds = creds.with_scopes(target_scopes)
+            else:
+                logging.warning("    [WARNING] Credentials object does not support .with_scopes(). Using as is.")
+
+            logging.info("    [SUCCESS] Credentials prepared.")
+        except Exception as e:
+            logging.error(f"    [FAILURE] Failed to get credentials: {e}")
+            raise e
+
+        # 2. Build Service
+        service = build('drive', 'v3', credentials=creds, cache_discovery=False)
+        logging.info("    [SUCCESS] Service built successfully.")
+
+        # 3. Discovery Logic
+        # Helper function to check if a folder name is relevant for Plan Anual exploration
+        def is_relevant_folder(folder_name, current_depth=0):
+            norm_name = normalize_text(folder_name)
+            if current_depth == 0:
+                return 'sistemas' in norm_name and 'gestion' in norm_name and 'clientes' in norm_name
+            if current_depth == 1:
+                return norm_name == 'activos'
+            if current_depth == 2:
+                skip_words = ['sgsst', 'sg-sst', 'otras', 'temporal', 'borradores']
+                return not any(word in norm_name for word in skip_words)
+            if current_depth == 3:
+                return 'plan' in norm_name and ('trabajo' in norm_name or 'anual' in norm_name)
+            if current_depth == 4:
+                return bool(re.match(r'^\d{4}$', folder_name))
+            return False
+        
+        # Recursive listing
+        def list_files_recursively(folder_id=None, all_items=None, current_depth=0, path_context=""):
+            if all_items is None:
+                all_items = []
+            if current_depth > 5:
+                return all_items
+            if folder_id:
+                query = f"'{folder_id}' in parents and trashed = false"
+            else:
+                query = "trashed = false"
+            page_token = None
+            while True:
+                try:
+                    response = service.files().list(
+                        q=query,
+                        fields="nextPageToken, files(id, name, mimeType, parents, owners)",
+                        pageSize=1000,
+                        pageToken=page_token
+                    ).execute()
+                    files = response.get('files', [])
+                    all_items.extend(files)
+                    for file in files:
+                        if file.get('mimeType') == 'application/vnd.google-apps.folder':
+                            folder_name = file.get('name', '')
+                            if is_relevant_folder(folder_name, current_depth):
+                                new_path = f"{path_context}/{folder_name}" if path_context else folder_name
+                                list_files_recursively(
+                                    file['id'], 
+                                    all_items, 
+                                    current_depth + 1,
+                                    new_path
+                                )
+                    page_token = response.get('nextPageToken')
+                    if not page_token:
+                        break
+                except Exception as e:
+                    logging.error(f"    [ERROR] Failed to list files in folder {folder_id}: {e}")
+                    break
+            return all_items
+        
+        logging.info("    Starting recursive file discovery...")
+        items = list_files_recursively()
+        logging.info(f"    [SUCCESS] Discovery completed. Found {len(items)} total items.")
+
+        if not items:
+            logging.info(">>> No files found.")
+            return
+
+        # Build path map
+        file_map = {item['id']: item for item in items}
+
+        def get_full_path(file_id, current_path=None):
+            if current_path is None:
+                current_path = []
+            if file_id not in file_map:
+                return "/" + "/".join(reversed(current_path))
+            file_obj = file_map[file_id]
+            current_path.append(file_obj['name'])
+            parents = file_obj.get('parents', [])
+            if not parents:
+                return "/" + "/".join(reversed(current_path))
+            return get_full_path(parents[0], current_path)
+
+        def is_plan_folder(name):
+            norm = normalize_text(name)
+            return 'plan' in norm and 'trabajo' in norm
+
+        structured_data = {}
+
+        # 4. Filter and structure data
+        logging.info(">>> Processing found items into structured data...")
+        files_to_download = []
+
+        for item in items:
+            mime_type = item.get('mimeType', '')
+            if 'folder' in mime_type:
+                continue
+            name = item.get('name', '')
+            if not name.endswith(('.xlsx', '.xls', '.xlsm')):
+                continue
+            
+            full_path = get_full_path(item['id'], [])
+            norm_path = normalize_text(full_path)
+            
+            # --- Logic from previous version ---
+            has_plan_anual_folder = 'plan anual' in norm_path and 'trabajo' in norm_path
+            excluded_folders = [
+                'plan de emergencia', 'plan de preparacion', 'plan de respuesta',
+                'plan de saneamiento', 'plan de mejoramiento', 'plan de mantenimiento',
+                'plan de educacion', 'plan estrategico', 'pesv', 'planificacion de desplazamientos',
+                'programa de capacitacion', 'plan de capacitacion'
+            ]
+            is_excluded = any(excluded in norm_path for excluded in excluded_folders)
+            norm_name = normalize_text(name)
+            has_strong_name_match = (
+                ('plan' in norm_name and 'trabajo' in norm_name) or
+                ('programas sst' in norm_name) or
+                ('plan anual' in norm_name and 'trabajo' in norm_name)
+            )
+            
+            if not ((has_plan_anual_folder and not is_excluded) or has_strong_name_match):
+                continue
+            
+            excluded_filenames = [
+                'simulacro', 'evacuacion', 'emergencia', 'vulnerabilidad',
+                'saneamiento', 'etiqueta', 'seguridad social', 'planilla',
+                'educacion virtual', 'capacitacion', 'brigada', 'induccion'
+            ]
+            if any(excluded in norm_name for excluded in excluded_filenames):
+                continue
+
+            # Extract Metadata
+            parts = [p for p in full_path.split('/') if p]
+            client_name = None
+            year_found = None
+            
+            # Extract Year
+            for part in parts:
+                if re.match(r'^\d{4}$', part):
+                    year_val = int(part)
+                    if 2020 <= year_val <= 2030:
+                        year_found = part
+                        break
+            
+            # Extract Client
+            plan_folder_index = -1
+            for i, part in enumerate(parts):
+                if is_plan_folder(part):
+                    plan_folder_index = i
+                    break
+            
+            if plan_folder_index > 0:
+                for j in range(plan_folder_index - 1, -1, -1):
+                    candidate = parts[j]
+                    norm_candidate = normalize_text(candidate)
+                    skip_words = ['activos', 'sistemas', 'gestion', 'clientes', 'mi unidad', 
+                                  'documentos', 'archivos', 'drive', 'shared']
+                    if norm_candidate not in skip_words and len(candidate) > 2 and not re.match(r'^\d{4}$', candidate):
+                        client_name = candidate
+                        break
+            
+            if not client_name and 'activos' in norm_path:
+                for i, part in enumerate(parts):
+                    if normalize_text(part) == 'activos' and i + 1 < len(parts):
+                        client_name = parts[i + 1]
+                        break
+            
+            if not client_name:
+                client_name = "Unknown_Client"
+            
+            year_val = year_found if year_found else "NO_YEAR"
+            
+            files_to_download.append({
+                'id': item['id'],
+                'name': name,
+                'path': full_path,
+                'client': client_name,
+                'year': year_val
+            })
+
+        # 5. Download Files Locally
+        logging.info(f">>> STEP 3: Downloading {len(files_to_download)} files to local storage...")
+        logging.info("---------------------------------------------------------------------------------")
+        
+        count = 0
+        for file_info in files_to_download:
+            try:
+                # Generate Local Filename
+                # Format: {cliente}_{year}_{nombre_original_normalizado}.xlsx
+                safe_client = sanitize_filename(file_info['client'])
+                safe_year = file_info['year']
+                safe_name = sanitize_filename(file_info['name'].rsplit('.', 1)[0]) # Remove extension for sanitizing
+                extension = file_info['name'].rsplit('.', 1)[1] if '.' in file_info['name'] else 'xlsx'
+                
+                local_filename = f"{safe_client}_{safe_year}_{safe_name}.{extension}"
+                local_path = os.path.join(DATA_DIR, local_filename)
+                
+                logging.info(f"    Downloading: {file_info['name']}")
+                logging.info(f"    To: {local_path}")
+                
+                request = service.files().get_media(fileId=file_info['id'])
+                with open(local_path, "wb") as fh:
+                    downloader = googleapiclient.http.MediaIoBaseDownload(fh, request)
+                    done = False
+                    while not done:
+                        status, done = downloader.next_chunk()
+                
+                count += 1
+                logging.info("    [OK] Download complete.")
+
+            except Exception as e:
+                logging.error(f"    [ERROR] Failed to download {file_info['name']}: {e}")
+
+        logging.info("---------------------------------------------------------------------------------")
+        logging.info(f">>> Download Summary: {count}/{len(files_to_download)} files downloaded successfully.")
+
+    except Exception as e:
+        logging.error("!!! CRITICAL ERROR: An unexpected error occurred.")
+        logging.error(e)
+        raise e
+
+def detectar_header_row(file_path):
+    """
+    Reads the first 15 rows of an Excel file without header assumptions.
+    Prints a preview to logs for manual inspection.
+    """
+    try:
+        logging.info(f"    [INSPECTING] {os.path.basename(file_path)}")
+        # Read header=None to see raw structure
+        df_preview = pd.read_excel(file_path, header=None, nrows=15)
+        
+        # Log basic info
+        logging.info(f"      Shape: {df_preview.shape}")
+        logging.info("      First 5 rows preview:")
+        
+        # Convert to string and log line by line to ensure readability in Airflow logs
+        preview_str = df_preview.head(5).to_string()
+        for line in preview_str.split('\n'):
+            logging.info(f"      {line}")
+            
+    except Exception as e:
+        logging.error(f"      [ERROR] Inspecting file failed: {e}")
+
+def listar_archivos_descargados(**kwargs):
+    """
+    Lists all files in the DATA directory (excluding 'consolidados').
+    Logs metadata: Name, Size, inferred Client/Year (from filename).
+    Calls `detectar_header_row` for diagnostics.
+    """
+    logging.info(">>> STEP 4: Listing and Inspecting Downloaded Files")
+    logging.info(f"    Source Directory: {DATA_DIR}")
+    
+    if not os.path.exists(DATA_DIR):
+        logging.warning("    Directory does not exist. Skipping.")
+        return
+
+    files = [f for f in os.listdir(DATA_DIR) 
+             if os.path.isfile(os.path.join(DATA_DIR, f)) 
+             and not f.startswith('~') # Ignore temporary open files
+             and not f.startswith('.')]
+    
+    if not files:
+        logging.warning("    No files found in local directory.")
+        return
+
+    files.sort()
+    
+    logging.info(f"    {'FILENAME':<60} | {'SIZE':<10} | {'CLIENT':<25} | {'YEAR':<6}")
+    logging.info("-" * 110)
+
+    for f in files:
+        full_path = os.path.join(DATA_DIR, f)
+        size_bytes = os.path.getsize(full_path)
+        
+        # Parse info from standardized filename: {client}_{year}_{name}.xlsx
+        try:
+            # Regex to capture Client (Group 1) and Year (Group 2)
+            # Assumes format: Client_Name_2024_FileName.xlsx
+            match = re.match(r'^(.*)_(\d{4})_.+$', f)
+            if match:
+                client_inferred = match.group(1)
+                year_inferred = match.group(2)
+            else:
+                client_inferred = "UNKNOWN"
+                year_inferred = "????"
+        except:
+            client_inferred = "ERROR"
+            year_inferred = "ERROR"
+            
+        logging.info(f"    {f[:57]+'...':<60} | {size_bytes:<10} | {client_inferred:<25} | {year_inferred:<6}")
+        
+        # Perform Detailed Diagnostic
+        detectar_header_row(full_path)
+        logging.info("-" * 110)
+
+def clean_and_transform_file(file_path):
+    """
+    Applies individual file cleaning rules:
+    1. Read header=[4,5,6] (rows 5,6,7).
+    2. Flatten and normalize headers (lowercase, no special chars, spaces to _).
+    3. Ffill column A (Program).
+    4. Remove completely empty rows and specific excluded patterns (months, headers).
+    5. Add 'client' and 'year' from filename (inferred from Drive structure).
+    6. Drop columns that are just month names or years without sub-metrics.
+    7. Save as *_clean.xlsx.
+    """
+    try:
+        logging.info(f"    [CLEANING] {os.path.basename(file_path)}")
+        
+        # 1. Read Excel with multi-level header
+        try:
+            xls = pd.ExcelFile(file_path)
+            sheet_names = [s.lower() for s in xls.sheet_names]
+            
+            target_sheet = 'resumen'
+            if target_sheet not in sheet_names:
+                logging.warning(f"      [SKIP] Sheet '{target_sheet}' not found in {file_path}. Available: {xls.sheet_names}")
+                return False
+            
+            # Find the actual sheet name preserving case
+            actual_sheet_name = xls.sheet_names[sheet_names.index(target_sheet)]
+            
+            # Read header rows 5, 6, 7 (indices 4, 5, 6)
+            df = pd.read_excel(file_path, sheet_name=actual_sheet_name, header=[4, 5, 6])
+            
+        except Exception as e:
+            logging.error(f"      [ERROR] Could not read sheet 'resumen' or headers [4,5,6] for {file_path}: {e}")
+            return False
+
+        # 2. Flatten and Normalize Headers
+        new_columns = []
+        for col in df.columns.values:
+            # col is a tuple of levels (L1, L2, L3)
+            clean_parts = []
+            for level in col:
+                s_level = str(level).strip()
+                if pd.notna(level) and s_level and 'Unnamed' not in s_level:
+                    clean_parts.append(s_level)
+            
+            if not clean_parts:
+                clean_name = f"col_{len(new_columns)}"
+            else:
+                # Join with underscore
+                raw_name = '_'.join(clean_parts).lower()
+                # Remove accents/special chars
+                clean_name = normalize_text(raw_name)
+                # Remove non-alphanumeric (except underscore)
+                clean_name = re.sub(r'[^\w]', '_', clean_name)
+                # Collapse multiple underscores
+                clean_name = re.sub(r'_+', '_', clean_name).strip('_')
+            
+            new_columns.append(clean_name)
+        
+        df.columns = new_columns
+        
+        # 3. Propagate 'program' column (Column A / Index 0)
+        # This is usually the first column representing the Program/Activity category
+        if not df.empty:
+            df.iloc[:, 0] = df.iloc[:, 0].ffill()
+        
+        # 4. Filter Rows
+        df.dropna(how='all', inplace=True)
+        
+        if df.empty:
+            logging.warning("      [WARNING] File became empty after dropna.")
+            return False
+
+        # Row Exclusion Lists
+        
+        # A. Substring Matches: If these phrases appear ANYWHERE in the row (joined), drop it.
+        exclude_phrases = [
+            "total actividades programadas", "total actividades ejecutadas",
+            "porcentaje de cumplimiento", "cumplimiento todos los programas",
+            "representante legal", "coordinador", "sgsst", "cedula",
+            "nota", "aprobo", "reviso", "elaboro",
+            "fecha de impresion", "pagina", "hoja"
+        ]
+        
+        # B. Exact Matches or Header Matches: 
+        # Check specifically if the row looks like a section header (often in the first column)
+        # or if the entire row content matches these values.
+        exclude_headers_exact = [
+           "capacitacion sst", "habitos y estilos de vida saludable", "copesst",
+           "plan estrategico de seguridad vial", "comite paritario de sst",
+           "comite de convivencia laboral", "brigada de emergencia",
+           "investigacion de accidentes", "inspecciones de seguridad",
+           "simulacros", "induccion y reinduccion", "elementos de proteccion personal",
+           "mantenimiento preventivo", "examenes medicos", "bateria de riesgo psicosocial",
+           "mediciones ambientales", "residuos solidos", "orden y aseo", "riesgo psicosocial",
+           # Months
+           "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+           "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
+        ]
+        
+        # Set of month tokens for counting
+        month_tokens = {
+            'ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'agos', 'ago', 'sep', 'sept', 'oct', 'nov', 'dic',
+            'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
+        }
+        
+        rows_to_drop = []
+        for idx, row in df.iterrows():
+            # Create a normalized string for the whole row (joined)
+            row_values = [str(val).lower() for val in row.values if pd.notna(val)]
+            row_str = " ".join(row_values)
+            
+            # 1. Check phrases (broad match)
+            if any(phrase in row_str for phrase in exclude_phrases):
+                rows_to_drop.append(idx)
+                continue
+                
+            # 2. Check specific headers in the first column (Program column)
+            # Use normalize_text to match 'capacitación' with 'capacitacion'
+            if not df.empty:
+                first_col_val = str(row.iloc[0]) if pd.notna(row.iloc[0]) else ""
+                norm_first_col = normalize_text(first_col_val).lower().strip()
+                
+                if norm_first_col in exclude_headers_exact:
+                    rows_to_drop.append(idx)
+                    continue
+            
+            # 3. Check if the ENTIRE row (joined) is just one of these headers (e.g. "ENE")
+            # JOINED string might be "ene ene ene" if repeated, or just "ene"
+            # Let's check if the simplified string is in the exact list
+            norm_row_str = normalize_text(row_str).strip()
+            if norm_row_str in exclude_headers_exact:
+                rows_to_drop.append(idx)
+                continue
+                
+            # 4. Check for month-heavy rows (e.g. "Riesgo Psicosocial ENE FEB MAR...")
+            # If a row contains many month names (>4), it's likely a header row.
+            row_token_set = set(str(val).lower().strip() for val in row.values if pd.notna(val))
+            # Split values into words to handle "ENE" inside a string if needed, but here exact cell match is safer
+            # or split the whole joined string
+            row_words = set(re.findall(r'\w+', row_str))
+            month_hits = len(row_words.intersection(month_tokens))
+            
+            if month_hits > 4:
+                rows_to_drop.append(idx)
+                continue
+        
+        if rows_to_drop:
+            logging.info(f"      [DROPPING ROWS] Dropping {len(rows_to_drop)} rows matching exclusion criteria.")
+            df.drop(rows_to_drop, inplace=True)
+        
+        # 5. Add 'client' and 'year' Columns
+        # Infer from filename: {client}_{year}_{name}.xlsx
+        filename = os.path.basename(file_path)
+        
+        # Regex to find the year (4 digits) surrounded by underscores
+        # We assume the standard format {client}_{year}_{name}.xlsx generated by the downloader
+        match = re.match(r'^(.*)_(\d{4})_.+$', filename)
+        if match:
+            client_val = match.group(1)
+            year_val = match.group(2)
+        else:
+            # Fallback for filenames that might not match exactly
+            client_val = "UNKNOWN"
+            year_val = "UNKNOWN"
+            logging.warning(f"      [WARN] Could not parse client/year from filename: {filename}")
+
+        # Explicitly add columns
+        df['client'] = client_val
+        df['year'] = year_val
+        
+        # 6. Column Exclusion Logic (Drop isolated months/years)
+        # Months blacklist (normalized)
+        months_blacklist = {
+            'ene', 'feb', 'mar', 'abr', 'may', 'jun', 
+            'jul', 'agos', 'sept', 'oct', 'nov', 'dic'
+        }
+        
+        cols_to_drop = []
+        for col in df.columns:
+            # Check for exact month match
+            if col in months_blacklist:
+                cols_to_drop.append(col)
+                continue
+                
+            # Check for year patterns like '2025', '2025_1'
+            # Regex: detailed info is 4 digits, optional _\d+
+            if re.match(r'^\d{4}(_\d+)?$', col):
+                cols_to_drop.append(col)
+                continue
+
+        if cols_to_drop:
+            logging.info(f"      [DROPPING COLS] Removing structureless monthly/yearly columns: {cols_to_drop}")
+            df.drop(columns=cols_to_drop, inplace=True)
+        
+        # 7. Save Clean Version
+        clean_path = file_path.rsplit('.', 1)[0] + '_clean.xlsx'
+        df.to_excel(clean_path, index=False)
+        logging.info(f"      [SUCCESS] Saved clean file: {os.path.basename(clean_path)} (Shape: {df.shape})")
+        return True
+
+    except Exception as e:
+        logging.error(f"      [ERROR] processing file {file_path}: {e}")
+        return False
+
+def procesar_archivos_descargados(**kwargs):
+    """
+    Iterates over downloaded files and applies cleaning rules.
+    """
+    logging.info(">>> STEP 3.5: Clean and Transform Downloaded Files")
+    
+    if not os.path.exists(DATA_DIR):
+        logging.warning("    No Data Directory found.")
+        return
+
+    files = [f for f in os.listdir(DATA_DIR) 
+             if os.path.isfile(os.path.join(DATA_DIR, f)) 
+             and f.endswith(('.xlsx', '.xls', '.xlsm'))
+             and not f.endswith('_clean.xlsx')
+             and not f.startswith('~')]
+    
+    count = 0
+    for f in files:
+        full_path = os.path.join(DATA_DIR, f)
+        if clean_and_transform_file(full_path):
+            count += 1
+            
+    logging.info(f"    Processed {count}/{len(files)} files successfully.")
+
+def consolidar_archivos(**kwargs):
+    """
+    Reads all *_clean.xlsx files, concatenates them,
+    and saves the result to the 'consolidados' directory.
+    """
+    logging.info(">>> STEP 5: Consolidating Files")
+    logging.info(f"    Source: {DATA_DIR}")
+    logging.info(f"    Target: {CONSOLIDATED_DIR}")
+    
+    if not os.path.exists(DATA_DIR):
+        logging.warning("    Source directory does not exist. Skipping consolidation.")
+        return
+
+    # List ONLY clean files
+    all_files = [
+        f for f in os.listdir(DATA_DIR)
+        if os.path.isfile(os.path.join(DATA_DIR, f))
+        and f.endswith('_clean.xlsx')
+        and not f.startswith('~')
+    ]
+    
+    if not all_files:
+        logging.warning("    No '_clean.xlsx' files to consolidate.")
+        return
+
+    logging.info(f"    Found {len(all_files)} clean files to consolidate.")
+    
+    dfs = []
+    
+    for filename in all_files:
+        file_path = os.path.join(DATA_DIR, filename)
+        try:
+            # Read Clean Excel (Header is now row 0)
+            df = pd.read_excel(file_path, header=0)
+            dfs.append(df)
+            logging.info(f"    [ADDED] {filename} (Shape: {df.shape})")
+        except Exception as e:
+            logging.error(f"    [ERROR] Failed to read {filename}: {e}")
+    
+    if not dfs:
+        logging.warning("    No valid dataframes to concatenate.")
+        return
+        
+    try:
+        logging.info("    Concatenating dataframes...")
+        consolidated_df = pd.concat(dfs, ignore_index=True)
+        
+        # Generate Output Filename with Timestamp
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_filename = f"plan_anual_trabajo_consolidado_{timestamp}.xlsx"
+        output_path = os.path.join(CONSOLIDATED_DIR, output_filename)
+        
+        # Save Consolidated File
+        logging.info(f"    Saving consolidated file to: {output_path}")
+        consolidated_df.to_excel(output_path, index=False)
+        
+        logging.info("    [SUCCESS] Consolidation complete.")
+        logging.info(f"    Total Rows: {len(consolidated_df)}")
+        logging.info(f"    Total Columns: {len(consolidated_df.columns)}")
+        
+    except Exception as e:
+        logging.error(f"    [ERROR] Consolidation failed: {e}")
+        raise e
+
+with DAG(
+    'automatizacion_plan_anual_de_trabajo',
+    default_args=default_args,
+    description='Google Drive Discovery -> Download Local -> Inspect -> Consolidate',
+    schedule_interval=None,
+    start_date=datetime(2023, 1, 1),
+    catchup=False,
+    tags=['gdrive', 'automation', 'plan', 'etl_v2'],
+) as dag:
+
+    start_task = PythonOperator(
+        task_id='start_pipeline',
+        python_callable=log_start,
+    )
+
+    check_access_task = PythonOperator(
+        task_id='verificar_credenciales_y_acceso',
+        python_callable=check_drive_access,
+    )
+
+    list_and_download_task = PythonOperator(
+        task_id='download_files_local',
+        python_callable=list_and_download_drive_files,
+    )
+
+    inspect_task = PythonOperator(
+        task_id='listar_archivos_descargados',
+        python_callable=listar_archivos_descargados,
+    )
+
+    process_task = PythonOperator(
+        task_id='procesar_archivos_descargados',
+        python_callable=procesar_archivos_descargados,
+    )
+
+    consolidate_task = PythonOperator(
+        task_id='consolidar_archivos',
+        python_callable=consolidar_archivos,
+    )
+
+    end_task = PythonOperator(
+        task_id='end_pipeline',
+        python_callable=log_end,
+    )
+
+    # Updated Sequence
+    # check -> download -> process (clean) -> inspect (raw) -> consolidate (clean)
+    start_task >> check_access_task >> list_and_download_task >> process_task >> inspect_task >> consolidate_task >> end_task
