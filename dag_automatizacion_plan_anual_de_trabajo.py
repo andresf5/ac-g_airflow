@@ -779,6 +779,52 @@ def consolidar_archivos(**kwargs):
         logging.error(f"    [ERROR] Consolidation failed: {e}")
         raise e
 
+def cargar_consolidado_a_postgres(**kwargs):
+    """
+    Finds the latest consolidated Excel file and uploads it to PostgreSQL (ACYGDB).
+    """
+    logging.info(">>> STEP 6: Loading consolidated file to Postgres")
+    logging.info(f"    Source: {CONSOLIDATED_DIR}")
+    
+    if not os.path.exists(CONSOLIDATED_DIR):
+        logging.warning("    Consolidated directory does not exist. Skipping DB load.")
+        return
+
+    files = [f for f in os.listdir(CONSOLIDATED_DIR) if f.startswith('plan_anual_trabajo_consolidado_') and f.endswith('.xlsx')]
+    if not files:
+        logging.warning("    No consolidated files found to load.")
+        return
+        
+    latest_file = sorted(files)[-1]
+    file_path = os.path.join(CONSOLIDATED_DIR, latest_file)
+    
+    logging.info(f"    Loading file: {latest_file}")
+    
+    try:
+        df = pd.read_excel(file_path)
+        
+        # Connect to Postgres
+        hook = PostgresHook(postgres_conn_id='ACYGDB')
+        engine = hook.get_sqlalchemy_engine()
+        
+        # Standardize column names for Postgres
+        def clean_col(col):
+            c = str(col).lower()
+            c = c.replace(' ', '_').replace(',', '')
+            c = c.replace('á', 'a').replace('é', 'e').replace('í', 'i').replace('ó', 'o').replace('ú', 'u')
+            c = c.replace('ñ', 'n')
+            return c
+        df.columns = [clean_col(c) for c in df.columns]
+
+        table_name = 'plan_anual_trabajo_consolidado'
+        logging.info(f"    Uploading {len(df)} rows to table: {table_name}")
+        
+        df.to_sql(table_name, engine, if_exists='replace', index=False)
+        logging.info("    [SUCCESS] Data loaded successfully to Postgres.")
+    except Exception as e:
+        logging.error(f"    [ERROR] Failed to load to Postgres: {e}")
+        raise e
+
 with DAG(
     'automatizacion_plan_anual_de_trabajo',
     default_args=default_args,
@@ -824,6 +870,11 @@ with DAG(
         python_callable=log_end,
     )
 
+    cargar_db_task = PythonOperator(
+        task_id='cargar_a_postgres',
+        python_callable=cargar_consolidado_a_postgres,
+    )
+
     # Updated Sequence
-    # check -> download -> process (clean) -> inspect (raw) -> consolidate (clean)
-    start_task >> check_access_task >> list_and_download_task >> process_task >> inspect_task >> consolidate_task >> end_task
+    # check -> download -> process (clean) -> inspect (raw) -> consolidate (clean) -> load to db
+    start_task >> check_access_task >> list_and_download_task >> process_task >> inspect_task >> consolidate_task >> cargar_db_task >> end_task
