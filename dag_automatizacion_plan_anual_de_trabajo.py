@@ -911,18 +911,18 @@ def cargar_detalle_a_postgres(**kwargs):
             
             if not actividades and not evidencias:
                 r = base_dict.copy()
-                r['actividad'] = None
-                r['evidencia'] = None
+                r['actividad'] = 'No aplica'
+                r['evidencia'] = 'No aplica'
                 records.append(r)
             else:
                 for act in actividades:
                     r = base_dict.copy()
                     r['actividad'] = act
-                    r['evidencia'] = None
+                    r['evidencia'] = 'No aplica'
                     records.append(r)
                 for evi in evidencias:
                     r = base_dict.copy()
-                    r['actividad'] = None
+                    r['actividad'] = 'No aplica'
                     r['evidencia'] = evi
                     records.append(r)
 
