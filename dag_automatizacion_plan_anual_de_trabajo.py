@@ -825,6 +825,121 @@ def cargar_consolidado_a_postgres(**kwargs):
         logging.error(f"    [ERROR] Failed to load to Postgres: {e}")
         raise e
 
+def cargar_detalle_a_postgres(**kwargs):
+    """
+    Parses 'objetivo_actividades_y_recursos' to extract 'programa', 'actividad', and 'evidencia'.
+    Uploads the exploded dataframe to a new table.
+    """
+    logging.info(">>> STEP 7: Loading exploded details to Postgres")
+    logging.info(f"    Source: {CONSOLIDATED_DIR}")
+    
+    if not os.path.exists(CONSOLIDATED_DIR):
+        logging.warning("    Consolidated directory does not exist. Skipping DB load.")
+        return
+
+    files = [f for f in os.listdir(CONSOLIDATED_DIR) if f.startswith('plan_anual_trabajo_consolidado_') and f.endswith('.xlsx')]
+    if not files:
+        logging.warning("    No consolidated files found to load.")
+        return
+        
+    latest_file = sorted(files)[-1]
+    file_path = os.path.join(CONSOLIDATED_DIR, latest_file)
+    
+    logging.info(f"    Loading file for details: {latest_file}")
+    
+    try:
+        df = pd.read_excel(file_path)
+        
+        # Standardize column names for Postgres
+        def clean_col(col):
+            c = str(col).lower()
+            c = c.replace(' ', '_').replace(',', '')
+            c = c.replace('á', 'a').replace('é', 'e').replace('í', 'i').replace('ó', 'o').replace('ú', 'u')
+            c = c.replace('ñ', 'n')
+            return c
+        df.columns = [clean_col(c) for c in df.columns]
+
+        target_col = 'objetivo_actividades_y_recursos'
+        if target_col not in df.columns:
+            logging.warning(f"    Column '{target_col}' not found. Cannot extract details.")
+            return
+
+        records = []
+        for idx, row in df.iterrows():
+            text = str(row[target_col]) if pd.notna(row[target_col]) else ""
+            
+            programa = text
+            actividades = []
+            evidencias = []
+            
+            match_act = re.search(r'(?i)\bactividades\s*:?', text)
+            match_evi = re.search(r'(?i)\bevidencias\s*:?', text)
+            
+            idx_split = -1
+            if match_act and match_evi:
+                idx_split = min(match_act.start(), match_evi.start())
+            elif match_act:
+                idx_split = match_act.start()
+            elif match_evi:
+                idx_split = match_evi.start()
+                
+            if idx_split != -1:
+                programa = text[:idx_split].strip()
+                resto = text[idx_split:]
+                
+                lines = [l.strip() for l in resto.split('\n') if l.strip()]
+                
+                current_section = None
+                for line in lines:
+                    lower_line = line.lower()
+                    if lower_line.startswith('actividades'):
+                        current_section = 'actividades'
+                        continue
+                    elif lower_line.startswith('evidencias'):
+                        current_section = 'evidencias'
+                        continue
+                    
+                    item = re.sub(r'^(\*|-|•|\d+\.|[a-zA-Z]\))?\s*', '', line).strip()
+                    if item:
+                        if current_section == 'actividades':
+                            actividades.append(item)
+                        elif current_section == 'evidencias':
+                            evidencias.append(item)
+
+            base_dict = row.to_dict()
+            base_dict['programa'] = programa
+            
+            if not actividades and not evidencias:
+                r = base_dict.copy()
+                r['actividad'] = None
+                r['evidencia'] = None
+                records.append(r)
+            else:
+                for act in actividades:
+                    r = base_dict.copy()
+                    r['actividad'] = act
+                    r['evidencia'] = None
+                    records.append(r)
+                for evi in evidencias:
+                    r = base_dict.copy()
+                    r['actividad'] = None
+                    r['evidencia'] = evi
+                    records.append(r)
+
+        df_new = pd.DataFrame(records)
+
+        hook = PostgresHook(postgres_conn_id='ACYGDB')
+        engine = hook.get_sqlalchemy_engine()
+        
+        table_name = 'plan_anual_trabajo_detalle'
+        logging.info(f"    Uploading {len(df_new)} rows to table: {table_name}")
+        
+        df_new.to_sql(table_name, engine, if_exists='replace', index=False)
+        logging.info("    [SUCCESS] Detailed data loaded successfully to Postgres.")
+    except Exception as e:
+        logging.error(f"    [ERROR] Failed to load details to Postgres: {e}")
+        raise e
+
 with DAG(
     'automatizacion_plan_anual_de_trabajo',
     default_args=default_args,
@@ -875,6 +990,11 @@ with DAG(
         python_callable=cargar_consolidado_a_postgres,
     )
 
+    cargar_detalle_db_task = PythonOperator(
+        task_id='cargar_detalle_a_postgres',
+        python_callable=cargar_detalle_a_postgres,
+    )
+
     # Updated Sequence
-    # check -> download -> process (clean) -> inspect (raw) -> consolidate (clean) -> load to db
-    start_task >> check_access_task >> list_and_download_task >> process_task >> inspect_task >> consolidate_task >> cargar_db_task >> end_task
+    # check -> download -> process (clean) -> inspect (raw) -> consolidate (clean) -> load to db -> load details -> end
+    start_task >> check_access_task >> list_and_download_task >> process_task >> inspect_task >> consolidate_task >> cargar_db_task >> cargar_detalle_db_task >> end_task
