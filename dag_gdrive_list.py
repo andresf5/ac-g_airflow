@@ -87,7 +87,7 @@ def list_drive_files(**kwargs):
 
         if not items:
             logging.info(">>> STEP 5: Processing Results - No files found.")
-            logging.info("=================================================================================")
+            logging.info("==================================================================================")
             return
 
         logging.info(f">>> STEP 5: Processing Results - Found {len(items)} items. Building paths...")
