@@ -11,6 +11,7 @@ import shutil
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.providers.google.common.hooks.base_google import GoogleBaseHook
+from airflow.providers.postgres.hooks.postgres import PostgresHook
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
@@ -119,15 +120,20 @@ def read_evaluation_df(file_path):
 
 def download_file_from_drive(service, file_id, destination_path):
     try:
+        logging.info(f"    [HTTP] Iniciando peticion get_media para file_id={file_id}")
         request = service.files().get_media(fileId=file_id)
+        logging.info(f"    [IO] Abriendo path local para escritura: {destination_path}")
         with open(destination_path, 'wb') as fh:
             downloader = MediaIoBaseDownload(fh, request)
             done = False
             while not done:
                 status, done = downloader.next_chunk()
+                if status:
+                    logging.info(f"    [PROGRESO] Descargado {int(status.progress() * 100)}%")
+        logging.info(f"    [ÉXITO] Descarga completada: {destination_path}")
         return True
     except Exception as e:
-        logging.error(f"    ✗ Error descargando id {file_id}: {e}")
+        logging.error(f"    [ERROR CRITICO] Error descargando id {file_id} hacia {destination_path}: {e}")
         return False
 
 # ============================================================================
@@ -262,9 +268,17 @@ def t2_download_files_task(**kwargs):
         logging.error(f"❌ [CRÍTICO] Error de conexión: {e}")
         raise e
         
-    raw_dir = '/opt/airflow/DATA/evaluacion_inicial'
-    os.makedirs(raw_dir, exist_ok=True)
-    logging.info(f"[OK] Directorio de descarga configurado: {raw_dir}")
+    base_path = os.path.dirname(os.path.abspath(__file__))
+    raw_dir = os.path.join(os.path.dirname(base_path), 'DATA', 'evaluacion_inicial')
+    
+    logging.info(f"    [INIT] raw_dir establecido para descargas en: {raw_dir}")
+    try:
+        logging.info(f"    [ACCION] Intentando crear directorio {raw_dir} (si no existe)...")
+        os.makedirs(raw_dir, exist_ok=True)
+        logging.info(f"    [OK] Directorio creado o ya existente: {raw_dir}")
+    except Exception as e:
+        logging.error(f"    [ERROR] No se pudo crear el directorio {raw_dir}: {e}")
+        raise
     
     downloaded_files = []
     
@@ -301,9 +315,14 @@ def t3_parse_and_save_dataframes_task(**kwargs):
     
     logging.info(f">>> TAREA 3: EXTRACCIÓN Y PARSEO DE DATAFRAMES ({len(downloaded_files)} archivos)")
     
-    processed_dir = tempfile.mkdtemp(prefix='evaluacion_processed_')
-    logging.info(f"[OK] Directorio processed creado: {processed_dir}")
-    
+    try:
+        logging.info("    [ACCION] Creando directorio temporal para archivos procesados (Pickle)...")
+        processed_dir = tempfile.mkdtemp(prefix='evaluacion_processed_')
+        logging.info(f"    [OK] Directorio processed creado exitosamente en: {processed_dir}")
+    except Exception as e:
+        logging.error(f"    [ERROR] No se pudo crear el directorio temporal: {e}")
+        raise
+        
     processed_files = []
     
     for f in downloaded_files:
@@ -314,9 +333,9 @@ def t3_parse_and_save_dataframes_task(**kwargs):
         df, error_reason = read_evaluation_df(local_path)
         
         if df is not None:
-            df['_client'] = client_name
-            df['_year'] = year_found
-            df['_file'] = name
+            df['cliente'] = client_name
+            df['año'] = year_found
+            df['archivo_origen'] = name
             
             # Guardamos intermedio como pickle para mantener la integridad de Pandas
             intermediate_path = os.path.join(processed_dir, f"{client_name}_{year_found}_{name}.pkl")
@@ -368,10 +387,26 @@ def t4_combine_and_export_task(**kwargs):
         combined_df = pd.concat(all_dfs, ignore_index=True)
         logging.info(f"✅ DataFrame unificado final generado. Dimensiones: {combined_df.shape}")
         
-        output_dir = '/opt/airflow/DATA/resultados'
-        os.makedirs(output_dir, exist_ok=True)
-        output_file = os.path.join(output_dir, 'evaluacion_inicial_combined.xlsx')
-        combined_df.to_excel(output_file, index=False)
+        base_path = os.path.dirname(os.path.abspath(__file__))
+        output_dir = os.path.join(os.path.dirname(base_path), 'DATA', 'evaluacion_inicial', 'consolidados')
+        logging.info(f"    [INIT] output_dir establecido en: {output_dir}")
+        try:
+            logging.info(f"    [ACCION] Intentando crear directorio {output_dir}...")
+            os.makedirs(output_dir, exist_ok=True)
+            logging.info(f"    [OK] Directorio output_dir verificado/creado: {output_dir}")
+        except Exception as e:
+            logging.error(f"    [ERROR] No se pudo crear el directorio para consolidados {output_dir}: {e}")
+            raise
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_file = os.path.join(output_dir, f'evaluacion_inicial_combined_{timestamp}.xlsx')
+        logging.info(f"    [ACCION] Guardando archivo consolidado en {output_file}...")
+        try:
+            combined_df.to_excel(output_file, index=False)
+            logging.info(f"    [OK] Archivo Excel guardado con exito en: {output_file}")
+        except Exception as e:
+            logging.error(f"    [ERROR] Fallo al guardar archivo consolidado a Excel: {e}")
+            raise
         logging.info(f"✅ Archivo consolidado exportado a: {output_file}")
     else:
         logging.warning("No se pudieron combinar los dataframes.")
@@ -385,7 +420,49 @@ def t4_combine_and_export_task(**kwargs):
             logging.warning(f"  ✗ Error borrando {processed_dir}: {e}")
             
     logging.info(f"  ℹ️  Los archivos originales descargados se mantienen en: {raw_dir}")
-    logging.info(">>> PIPELINE COMPLETADO EXITOSAMENTE")
+    logging.info(">>> PIPELINE COMBINE COMPLETADO EXITOSAMENTE")
+
+def t5_upload_to_postgres_task(**kwargs):
+    logging.info(">>> TAREA 5: CARGA A POSTGRES (ACYGDB)")
+    base_path = os.path.dirname(os.path.abspath(__file__))
+    output_dir = os.path.join(os.path.dirname(base_path), 'DATA', 'evaluacion_inicial', 'consolidados')
+    
+    logging.info(f"    [INIT] Directorio donde se buscaran consolidados: {output_dir}")
+    if not os.path.exists(output_dir):
+        logging.warning(f"El directorio {output_dir} no existe. Fin.")
+        return
+        
+    files = [f for f in os.listdir(output_dir) if f.startswith('evaluacion_inicial_combined') and f.endswith('.xlsx')]
+    if not files:
+        logging.warning("No hay archivos consolidados para cargar.")
+        return
+        
+    latest_file = sorted(files)[-1]
+    file_path = os.path.join(output_dir, latest_file)
+    logging.info(f"Cargando archivo: {latest_file}")
+    
+    try:
+        df = pd.read_excel(file_path)
+        hook = PostgresHook(postgres_conn_id='ACYGDB')
+        engine = hook.get_sqlalchemy_engine()
+        
+        # Limpiar nombres de columnas para Postgres
+        def clean_col(col):
+            c = str(col).lower()
+            c = c.replace(' ', '_').replace(',', '')
+            c = c.replace('á', 'a').replace('é', 'e').replace('í', 'i').replace('ó', 'o').replace('ú', 'u').replace('ñ', 'n')
+            return c
+        df.columns = [clean_col(c) for c in df.columns]
+
+        table_name = 'evaluacion_inicial_consolidado'
+        logging.info(f"    [ACCION] Subiendo {len(df)} filas y {len(df.columns)} columnas a Postgres, tabla: {table_name}")
+        
+        df.to_sql(table_name, engine, if_exists='replace', index=False)
+        logging.info("    [ÉXITO] Datos cargados correctamente en Postgres mediante to_sql.")
+        logging.info(">>> PIPELINE COMPLETO FINALIZADO EXITOSAMENTE")
+    except Exception as e:
+        logging.error(f"    [ERROR CRITICO] Fallo general cargando a Postgres en tarea 5: {e}")
+        raise e
 
 # ============================================================================
 # DEFINICIÓN DEL DAG
@@ -433,5 +510,12 @@ t4_combine = PythonOperator(
     dag=dag,
 )
 
+t5_upload = PythonOperator(
+    task_id='upload_to_postgres_task',
+    python_callable=t5_upload_to_postgres_task,
+    dag=dag,
+)
+
 # Secuencia de ejecución
-t1_discover >> t2_download >> t3_parse >> t4_combine
+t1_discover >> t2_download >> t3_parse >> t4_combine >> t5_upload
+\
